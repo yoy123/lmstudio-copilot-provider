@@ -28,6 +28,8 @@ export interface LMStudioModel {
   display_name?: string;
   architecture?: string;
   max_context_length?: number;
+  loaded_context_length?: number;
+  state?: string;
   capabilities?: {
     vision?: boolean;
     trained_for_tool_use?: boolean;
@@ -149,7 +151,8 @@ export interface ChatCompletionRequest {
   stop?: string[];
   stream_options?: { include_usage: boolean };
   tools?: ChatTool[];
-  tool_choice?: 'none' | 'auto' | { type: 'function'; function: { name: string } };
+  tool_choice?: 'none' | 'auto' | 'required' | { type: 'function'; function: { name: string } };
+  response_format?: { type: 'json_schema'; json_schema: { name: string; strict: boolean; schema: Record<string, unknown> } };
   /** Qwen3 / thinking models: set false to skip generating a reasoning trace */
   enable_thinking?: boolean;
   /** OpenAI-style reasoning effort hint for models that support it (e.g. o1, o3, QwQ) */

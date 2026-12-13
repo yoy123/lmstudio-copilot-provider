@@ -63,6 +63,7 @@ function loadSource(filename) {
 
 const { LMStudioClient } = loadSource('lmstudio-client.ts');
 const { LMStudioProvider } = loadSource('lmstudio-provider.ts');
+const { resolveToolName, explicitlyRequestedTool, parseStandaloneCall } = loadSource('tool-call-validation.ts');
 const logger = {
   verbose(message) { logs.push(['verbose', message]); },
   warn(message) { logs.push(['warning', message]); },
@@ -134,10 +135,10 @@ test('model context sizes are not all clamped to 128K', async () => {
   const provider = await providerFor([model(1048576, 'large'), model(262144, 'medium'), model(8192, 'small')]);
   const info = provider.provideLanguageModelChatInformation({}, token);
   assert.deepEqual(Object.fromEntries(info.map(m => [m.id, m.maxInputTokens])), {
-    large: 1032192, medium: 245760, small: 4096,
+    large: 1040384, medium: 253952, small: 7168,
   });
   assert.deepEqual(Object.fromEntries(info.map(m => [m.id, m.maxOutputTokens])), {
-    large: 16384, medium: 16384, small: 4096,
+    large: 8192, medium: 8192, small: 1024,
   });
 });
 
@@ -150,7 +151,7 @@ test('explicit smaller input cap is respected', async () => {
 test('missing, zero, negative and NaN model limits use the 32K fallback', async () => {
   for (const limit of [undefined, 0, -1, NaN]) {
     const provider = await providerFor([model(limit)]);
-    assert.equal(provider.provideLanguageModelChatInformation({}, token)[0].maxInputTokens, 16384);
+    assert.equal(provider.provideLanguageModelChatInformation({}, token)[0].maxInputTokens, 28672);
   }
 });
 
@@ -162,22 +163,22 @@ test('unknown limits also respect a smaller user cap', async () => {
 
 test('live metadata does not erase a known installed context limit', async () => {
   const provider = await providerFor([model(262144)], [model(undefined)]);
-  assert.equal(provider.provideLanguageModelChatInformation({}, token)[0].maxInputTokens, 245760);
+  assert.equal(provider.provideLanguageModelChatInformation({}, token)[0].maxInputTokens, 253952);
 });
 
 test('a smaller live context takes precedence over installed metadata', async () => {
   const provider = await providerFor([model(1048576)], [model(16384)]);
   const info = provider.provideLanguageModelChatInformation({}, token)[0];
-  assert.equal(info.maxInputTokens, 8192);
-  assert.equal(info.maxOutputTokens, 8192);
+  assert.equal(info.maxInputTokens, 14336);
+  assert.equal(info.maxOutputTokens, 2048);
 });
 
 test('model switching recalculates both input and output limits', async () => {
   const provider = await providerFor([model(1048576, 'large'), model(8192, 'small')]);
   const info = Object.fromEntries(provider.provideLanguageModelChatInformation({}, token).map(item => [item.id, item]));
-  assert.equal(info.large.maxInputTokens, 1032192);
-  assert.equal(info.small.maxInputTokens, 4096);
-  assert.equal(info.small.maxOutputTokens, 4096);
+  assert.equal(info.large.maxInputTokens, 1040384);
+  assert.equal(info.small.maxInputTokens, 7168);
+  assert.equal(info.small.maxOutputTokens, 1024);
 });
 
 test('API discovery uses the smallest valid loaded-instance context', async () => {
@@ -186,7 +187,9 @@ test('API discovery uses the smallest valid loaded-instance context', async () =
     loaded_instances: [{ config: { context_length: 65536 } }, { context_length: 16384 }, { context_length: 0 }],
   }] });
   const models = await new LMStudioClient(logger).getModels();
-  assert.equal(models[0].max_context_length, 16384);
+  assert.equal(models[0].max_context_length, 1048576);
+  assert.equal(models[0].loaded_context_length, 16384);
+  assert.equal(models[0].loaded, true);
 });
 
 test('model discovery falls back to OpenAI endpoints and local readiness skips the LM Studio CLI', async () => {
@@ -277,7 +280,7 @@ test('tool calls and final usage both survive streaming', async () => {
     { choices: [{ delta: { tool_calls: [{ index: 0, id: 'call-1', function: { name: 'read_file', arguments: '{"path":' } }] } }] },
     { choices: [{ delta: { tool_calls: [{ index: 0, function: { arguments: '"README.md"}' } }] } }] },
     { choices: [], usage }, '[DONE]',
-  ])));
+  ]), false, new Set(['read_file'])));
   assert.equal(parts[0].toolCall.function.arguments, '{"path":"README.md"}');
   assert.equal(parts.filter(p => p.toolCall).length, 1);
   assert.deepEqual(parts.at(-1), { usage });
@@ -319,7 +322,7 @@ test('chat requests refresh context limits after lazy-loading an unloaded model'
     capabilities: { toolCalling: true },
   }, [], { modelOptions: { maxOutputTokens: 20000 } }, { report: part => parts.push(part) }, token);
 
-  assert.equal(sentOptions.maxTokens, 16384);
+  assert.equal(sentOptions.maxTokens, 4096);
   assert.equal(parts[0].value, 'Ready');
 });
 
@@ -395,6 +398,8 @@ for (const [version, supported] of [['1.104.0', false], ['1.139.9', false], ['1.
     const usage = { prompt_tokens: 99, completion_tokens: 7 };
     const provider = new LMStudioProvider({
       ensureModelLoaded: async () => true,
+      getInstalledModels: async () => [],
+      getModels: async () => [],
       async *streamChatCompletionWithTools() { yield { text: 'OK' }; yield { usage }; },
     }, {}, logger);
     const parts = [];
@@ -407,3 +412,283 @@ for (const [version, supported] of [['1.104.0', false], ['1.139.9', false], ['1.
     }
   });
 }
+test('large configured output cannot consume half a 128K window', async () => {
+  settings.maxOutputTokens = 100000;
+  const provider = await providerFor([model(128000)]);
+  const info = provider.provideLanguageModelChatInformation({}, token)[0];
+  assert.equal(info.maxOutputTokens, 16000);
+  assert.equal(info.maxInputTokens, 112000);
+});
+
+test('legacy API loaded context and explicit unloaded state are honored', async () => {
+  global.fetch = async url => url.endsWith('/api/v1/models')
+    ? new Response('', { status: 404 })
+    : Response.json({ data: [
+      { ...model(262144), loaded: undefined, state: 'loaded', loaded_context_length: 32768 },
+      { ...model(262144, 'unloaded'), loaded: undefined, state: 'not-loaded' },
+      { id: 'embedding', type: 'embeddings' },
+    ] });
+  const live = await new LMStudioClient(logger).getModels();
+  assert.equal(live.length, 2);
+  const provider = await providerFor([], live);
+  const info = Object.fromEntries(provider.provideLanguageModelChatInformation({}, token).map(m => [m.id, m]));
+  assert.equal(info['test-model'].maxInputTokens, 28672);
+  assert.equal(info['test-model'].isLoaded, true);
+  assert.equal(info.unloaded.isLoaded, false);
+});
+
+test('v1 API listing does not mark unloaded models as loaded', async () => {
+  global.fetch = async () => Response.json({ models: [{ key: 'test-model', max_context_length: 262144, loaded_instances: [] }] });
+  const live = await new LMStudioClient(logger).getModels();
+  const provider = await providerFor([], live);
+  assert.equal(provider.provideLanguageModelChatInformation({}, token)[0].isLoaded, false);
+});
+
+test('already-loaded model context is refreshed after server-side reload', async () => {
+  let sent;
+  const provider = new LMStudioProvider({
+    ensureModelLoaded: async () => true,
+    getInstalledModels: async () => [model(262144)],
+    getModels: async () => [{ ...model(262144), loaded_context_length: 16384 }],
+    async *streamChatCompletionWithTools(_id, _messages, options) { sent = options; yield { text: 'OK' }; },
+  }, {}, logger);
+  await provider.provideLanguageModelChatResponse({
+    lmstudioModelId: 'test-model', isLoaded: true, maxInputTokens: 253952, maxOutputTokens: 8192,
+  }, [], {}, { report() {} }, token);
+  assert.equal(sent.maxTokens, 2048);
+});
+
+
+test('an explicit standalone JSON tool call can be accepted in required mode', async () => {
+  const parts = await collect(new LMStudioClient(logger).processSSEStream(sse([
+    { choices: [{ delta: { content: 'assistant\n{"name":"lookup_color","arguments":{"item":"beta"}}' } }] },
+    { choices: [{ delta: {}, finish_reason: 'stop' }] }, '[DONE]',
+  ]), false, new Set(['lookup_color']), true));
+  assert.equal(parts.filter(p => p.text).length, 0);
+  assert.equal(parts.filter(p => p.toolCall).length, 1);
+  assert.equal(parts[0].toolCall.function.arguments, '{"item":"beta"}');
+});
+
+test('normal text and quoted or malformed function syntax remain text', async () => {
+  for (const output of [
+    '{"name":"lookup_color","arguments":{"item":"beta"}}',
+    'Example: <tool_call>{"name":"lookup_color","arguments":{"item":"alpha"}}</tool_call>',
+    '```json\n{"name":"lookup_color","arguments":{"item":"alpha"}}\n```',
+    '<lookup_color item="alpha">',
+    '{"type":"function","function":{"name":"lookup_color","parameters":{"item":"alpha"}}}',
+  ]) {
+    const parts = await collect(new LMStudioClient(logger).processSSEStream(sse([
+      { choices: [{ delta: { content: output } }] }, '[DONE]',
+    ]), false, new Set(['lookup_color'])));
+    assert.deepEqual(parts, [{text: output}]);
+  }
+});
+
+test('standalone Qwen XML tool protocol is retained', async () => {
+  const parts = await collect(new LMStudioClient(logger).processSSEStream(sse([
+    {choices: [{delta: {content: '<tool_call>\n{"name":"lookup_color","arguments":{"item":"alpha"}}\n</tool_call>'}}]},
+    '[DONE]',
+  ], 1), false, new Set(['lookup_color'])));
+  assert.equal(parts.length, 1);
+  assert.equal(parts[0].toolCall.function.name, 'lookup_color');
+  assert.deepEqual(JSON.parse(parts[0].toolCall.function.arguments), {item:'alpha'});
+});
+
+test('never promotes an unavailable textual function name to an executable tool call', async () => {
+  const parts = await collect(new LMStudioClient(logger).processSSEStream(sse([
+    { choices: [{ delta: { content: '{"name":"not_allowed","arguments":{"x":1}}' } }] }, '[DONE]',
+  ]), false, new Set(['lookup_color'])));
+  assert.equal(parts.filter(p => p.toolCall).length, 0);
+  assert.equal(parts.filter(p => p.text).length, 1);
+});
+
+
+test('explicitly named tool uses LM Studio required mode and advertises only that tool', async () => {
+  let request;
+  global.fetch = async (_url, init) => {
+    request = JSON.parse(init.body);
+    return new Response(sse(['[DONE]']));
+  };
+  const client = new LMStudioClient(logger);
+  const tools = [
+    { type: 'function', function: { name: 'lookup_color', description: 'color', parameters: { type: 'object' } } },
+    { type: 'function', function: { name: 'lookup_size', description: 'size', parameters: { type: 'object' } } },
+  ];
+  await collect(client.streamChatCompletionWithTools(
+    'test-model',
+    [{ role: 'user', content: 'Use lookup_color for item alpha.' }],
+    { tools },
+  ));
+  assert.equal(request.tool_choice, 'required');
+  assert.equal(request.tools.length, 1);
+  assert.equal(request.tools[0].function.name, 'lookup_color');
+  assert.equal(request.messages[0].role, 'user');
+});
+
+test('generic tool request keeps automatic tool choice and full tool set', async () => {
+  let request;
+  global.fetch = async (_url, init) => {
+    request = JSON.parse(init.body);
+    return new Response(sse(['[DONE]']));
+  };
+  const client = new LMStudioClient(logger);
+  const tools = [
+    { type: 'function', function: { name: 'lookup_color', description: 'color', parameters: { type: 'object' } } },
+    { type: 'function', function: { name: 'lookup_size', description: 'size', parameters: { type: 'object' } } },
+  ];
+  await collect(client.streamChatCompletionWithTools(
+    'test-model',
+    [{ role: 'user', content: 'Use an appropriate tool to inspect item alpha.' }],
+    { tools },
+  ));
+  assert.equal(request.tool_choice, 'auto');
+  assert.equal(request.tools.length, 2);
+});
+
+test('ambiguous repeated bare calls are rejected instead of executing the first', async () => {
+  const text = [
+    '{"name":"lookup_color","arguments":{"item":"alpha"}}',
+    '{"name":"lookup_color","arguments":{"item":"beta"}}',
+  ].join('\n');
+  const parts = await collect(new LMStudioClient(logger).processSSEStream(sse([
+    { choices: [{ delta: { content: text } }] }, '[DONE]',
+  ]), false, new Set(['lookup_color'])));
+  const calls = parts.filter(p => p.toolCall);
+  assert.equal(calls.length, 0);
+  assert.equal(parts[0].text, text);
+});
+
+
+test('explicitly named tool survives maxTools pruning', async () => {
+  const tools = [
+    makeTool('first_tool', 'ordinary tool'),
+    makeTool('playwright_browser_navigate', 'navigate a browser to a URL'),
+    makeTool('third_tool', 'ordinary tool'),
+  ];
+  const messages = [{
+    role: 1,
+    content: [new vscode.LanguageModelTextPart('Use playwright_browser_navigate to open google.com')],
+  }];
+  const selected = await convertedTools(tools, { maxInputTokens: 10000, maxTools: 1, messages });
+  assert.deepEqual(selected.map(item => item.function.name), ['playwright_browser_navigate']);
+});
+
+
+test('mcp-prefixed tool is selected when user names its short alias', async () => {
+  const tools = [
+    makeTool('ordinary_tool'),
+    makeTool('mcp_playwright_browser_navigate', 'navigate browser'),
+  ];
+  const messages = [{
+    role: 1,
+    content: [new vscode.LanguageModelTextPart('Use playwright_browser_navigate to open google.com')],
+  }];
+  const selected = await convertedTools(tools, { maxInputTokens: 10000, maxTools: 1, messages });
+  assert.deepEqual(selected.map(item => item.function.name), ['mcp_playwright_browser_navigate']);
+});
+
+test('short tool alias forces canonical mcp-prefixed function', async () => {
+  let request;
+  global.fetch = async (_url, init) => {
+    request = JSON.parse(init.body);
+    return new Response(sse(['[DONE]']));
+  };
+  const client = new LMStudioClient(logger);
+  const tools = [{
+    type: 'function',
+    function: { name: 'mcp_playwright_browser_navigate', description: 'navigate', parameters: { type: 'object' } },
+  }];
+  await collect(client.streamChatCompletionWithTools(
+    'test-model',
+    [{ role: 'user', content: 'Use playwright_browser_navigate to open google.com' }],
+    { tools },
+  ));
+  assert.equal(request.tool_choice, 'required');
+  assert.equal(request.tools.length, 1);
+  assert.equal(request.tools[0].function.name, 'mcp_playwright_browser_navigate');
+});
+
+test('textual short alias is canonicalized before becoming a tool call', async () => {
+  const parts = await collect(new LMStudioClient(logger).processSSEStream(sse([
+    { choices: [{ delta: { content: '{"name":"playwright_browser_navigate","arguments":{"url":"https://www.google.com"}}' } }] },
+    '[DONE]',
+  ]), false, new Set(['mcp_playwright_browser_navigate']), true));
+  assert.equal(parts.length, 1);
+  assert.equal(parts[0].toolCall.function.name, 'mcp_playwright_browser_navigate');
+});
+
+test('hyphenated tool ID survives pruning when requested using an underscore alias', async () => {
+  const tools = [makeTool('other_tool'), makeTool('playwright-browser_navigate'), makeTool('playwright-browser_navigate_back')];
+  const messages = [{role:1,content:[new vscode.LanguageModelTextPart('<current_datetime>2026-12-05</current_datetime>\nUse the playwright_browser_navigate tool to open a page.')]}];
+  const selected = await convertedTools(tools, {maxTools:1,messages});
+  assert.deepEqual(selected.map(t => t.function.name), ['playwright-browser_navigate']);
+});
+
+test('UI-TARS named request uses constrained arguments and reports the exact registered tool ID', async () => {
+  let request;
+  global.fetch = async (_url, init) => {
+    request = JSON.parse(init.body);
+    return new Response(sse([
+      {choices:[{delta:{content:'{"item":"alpha"}'},finish_reason:'stop'}]},
+      {choices:[],usage:{prompt_tokens:100,completion_tokens:8}},'[DONE]',
+    ],1));
+  };
+  const tool = {type:'function',function:{name:'mcp_lookup-color',parameters:{type:'object',properties:{item:{type:'string'}},required:['item'],additionalProperties:false}}};
+  const parts = await collect(new LMStudioClient(logger).streamChatCompletionWithTools('ui-tars-1.5-7b',[{role:'user',content:'Use lookup_color for item alpha.'}],{tools:[tool]}));
+  assert.equal(request.tools, undefined);
+  assert.equal(request.response_format.type,'json_schema');
+  assert.equal(parts[0].toolCall.function.name,'mcp_lookup-color');
+  assert.equal(parts[0].toolCall.function.arguments,'{"item":"alpha"}');
+  assert.equal(parts[1].usage.completion_tokens,8);
+});
+
+test('invalid constrained tool arguments fail closed', async () => {
+  global.fetch = async () => new Response(sse([{choices:[{delta:{content:'{"item":42}'},finish_reason:'stop'}]},'[DONE]']));
+  const tool={type:'function',function:{name:'lookup_color',parameters:{type:'object',properties:{item:{type:'string'}},required:['item']}}};
+  await assert.rejects(collect(new LMStudioClient(logger).streamChatCompletionWithTools('ui-tars-1.5-7b',[{role:'user',content:'Use lookup_color for item alpha.'}],{tools:[tool]})),/registered tool input schema/);
+});
+
+test('mentions, examples, negations, and tool-result followups do not force a tool', async () => {
+  const tools=[{type:'function',function:{name:'lookup_color',parameters:{type:'object'}}}];
+  for(const messages of [
+    [{role:'user',content:'Explain lookup_color.'}],
+    [{role:'user',content:'Use lookup_color as an example.'}],
+    [{role:'user',content:'Do not call lookup_color.'}],
+    [{role:'user',content:'Use lookup_color for item alpha.'},{role:'tool',content:'blue'}],
+  ]) {
+    let request;
+    global.fetch=async (_url,init)=>{request=JSON.parse(init.body);return new Response(sse(['[DONE]']));};
+    await collect(new LMStudioClient(logger).streamChatCompletionWithTools('ui-tars-1.5-7b',messages,{tools}));
+    assert.equal(request.response_format,undefined);
+    assert.equal(request.tool_choice,'auto');
+  }
+});
+
+
+test('Copilot namespace aliases resolve to the exact registered tool ID', () => {
+  assert.equal(resolveToolName('copilot_readFile', ['readFile']), 'readFile');
+  assert.equal(resolveToolName('mcp_readFile', ['readFile']), 'readFile');
+  assert.equal(resolveToolName('vscode_readFile', ['readFile']), 'readFile');
+  assert.equal(resolveToolName('playwright_browser_navigate', ['mcp_playwright-browser_navigate']), 'mcp_playwright-browser_navigate');
+});
+
+test('explicit request accepts Copilot namespace alias for a registered tool', () => {
+  assert.equal(
+    explicitlyRequestedTool('Use copilot_readFile to read package.json.', ['readFile', 'list_bash']),
+    'readFile',
+  );
+});
+
+test('namespace alias resolution fails closed when the registered match is ambiguous', () => {
+  assert.equal(resolveToolName('copilot_readFile', ['readFile', 'mcp_readFile']), undefined);
+});
+
+test('standalone model call canonicalizes Copilot namespace alias', () => {
+  const call = parseStandaloneCall(
+    '{"name":"copilot_readFile","arguments":{"path":"package.json"}}',
+    ['readFile'],
+    true,
+  );
+  assert.equal(call.function.name, 'readFile');
+  assert.equal(call.function.arguments, '{"path":"package.json"}');
+});

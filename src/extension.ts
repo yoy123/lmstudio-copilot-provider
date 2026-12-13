@@ -249,7 +249,8 @@ export async function activate(context: vscode.ExtensionContext) {
           registerProvider();
         }
         logger.info('Configuration changed, refreshing models...');
-        provider?.refreshModels();
+        provider?.notifyConfigurationChanged();
+        void provider?.refreshModels();
       }
     })
   );

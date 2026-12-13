@@ -1,3 +1,5 @@
+import { randomUUID } from 'node:crypto';
+import { explicitlyRequestedTool, resolveToolName, parseStandaloneCall, validatedArguments } from './tool-call-validation';
 import * as vscode from 'vscode';
 import * as cp from 'child_process';
 import * as os from 'os';
@@ -37,9 +39,6 @@ interface GemmaChannelState {
   insideThought: boolean;
   pending: string;
 }
-
-// XML tool-call pattern: <tool_call>{"name":"fn","arguments":{…}}</tool_call>
-const XML_TOOL_CALL_RE = /<tool_call>\s*([\s\S]*?)\s*<\/tool_call>/g;
 
 /**
  * Low-level HTTP streaming client for LM Studio's OpenAI-compatible API.
@@ -352,7 +351,9 @@ export class LMStudioClient {
           return {
             id: m.key, object: 'model', owned_by: m.publisher || 'unknown',
             type: m.type, publisher: m.publisher, display_name: m.display_name,
-            architecture: m.architecture, max_context_length: loadedContextLength ?? m.max_context_length,
+            architecture: m.architecture, max_context_length: m.max_context_length,
+            loaded_context_length: loadedContextLength,
+            loaded: Array.isArray(m.loaded_instances) ? m.loaded_instances.length > 0 : undefined,
             capabilities: m.capabilities,
           };
         });
@@ -363,6 +364,10 @@ export class LMStudioClient {
         this.log(`Unexpected response shape: ${Object.keys(raw)}`);
         models = [];
       }
+      models = models.filter(model => !['embedding', 'embeddings'].includes(model.type ?? '')).map(model => ({
+        ...model,
+        loaded: model.loaded ?? (model.state === 'loaded' ? true : model.state === 'not-loaded' ? false : undefined),
+      }));
       this.log(`Found ${models.length} models: ${models.map(m => m.id).join(', ')}`);
       return models;
     } catch (e) {
@@ -406,7 +411,7 @@ export class LMStudioClient {
     if (!this.isLocalServerUrl()) {
       this.log('Skipping local `lms ps` because the configured server URL is not local');
       const liveModels = await this.getModels();
-      return new Set(liveModels.map((model) => model.id));
+      return new Set(liveModels.filter((model) => model.loaded !== false).map((model) => model.id));
     }
 
     const rawModels = await this.execLmsJson<LMStudioLocalModel[]>(['ps', '--json'], this.getConfig().requestTimeout);
@@ -687,9 +692,41 @@ export class LMStudioClient {
       body.reasoning_effort = 'none';
       this.log("reasoning_effort=none (derived from enableThinking=false)");
     }
+    let structuredTool: ChatTool | undefined;
     if (options.tools?.length) {
       body.tools = options.tools;
-      body.tool_choice = 'auto';
+
+      const lastUserMessage = normalizedMessages.at(-1);
+      const lastUserText = lastUserMessage?.role !== 'user' || normalizedMessages.at(-2)?.role === 'tool' ? '' :
+        typeof lastUserMessage.content === 'string' ? lastUserMessage.content :
+        Array.isArray(lastUserMessage.content) ? lastUserMessage.content
+          .filter((part): part is Extract<ChatMessageContentPart, { type: 'text' }> => part.type === 'text')
+          .map(part => part.text).join(' ') : '';
+      const name = explicitlyRequestedTool(lastUserText, options.tools.map(tool => tool.function.name));
+      const namedTool = options.tools.find(tool => tool.function.name === name);
+      if (namedTool && /ui[-_]?tars/i.test(modelId)) {
+        // Use the supported JSON-schema response interface rather than guessing
+        // whether ordinary model prose represents an executable tool call.
+        structuredTool = namedTool;
+        delete body.tools;
+        body.response_format = {
+          type: 'json_schema',
+          json_schema: { name: 'tool_arguments', strict: true,
+            schema: namedTool.function.parameters ?? { type: 'object' } },
+        };
+        body.temperature = 0;
+        body.messages = [
+          { role: 'system', content: `Return only the JSON arguments for the requested function "${name}". Use the exact values requested by the user. Do not invent missing information or describe the action. Function definition: ${JSON.stringify(namedTool.function)}` },
+          ...normalizedMessages,
+        ];
+        this.log(`Structured arguments for explicitly requested tool: ${name}`);
+      } else {
+        body.tool_choice = 'auto';
+        if (namedTool) {
+          body.tools = [namedTool];
+          body.tool_choice = 'required';
+        }
+      }
       this.log(`Request includes ${options.tools.length} tools`);
     }
 
@@ -713,7 +750,29 @@ export class LMStudioClient {
         this.log(`Gemma channel-thinking transform enabled for model: ${modelId}`);
       }
 
-      yield* this.processSSEStream(resp.body, gemmaChannelTransformEnabled);
+      const allowedToolNames = new Set(body.tools?.map(tool => tool.function.name) ?? []);
+      if (structuredTool) {
+        let output = '';
+        let usage: Extract<StreamPart, { usage: unknown }> | undefined;
+        for await (const part of this.processSSEStream(resp.body, false, new Set(), false, true)) {
+          if ('text' in part) output += part.text;
+          if ('usage' in part) usage = part;
+        }
+        const args = validatedArguments(structuredTool, output.trim());
+        yield { toolCall: { id: 'call_' + randomUUID(), type: 'function', function: {
+          name: structuredTool.function.name, arguments: JSON.stringify(args),
+        } } };
+        if (usage) yield usage;
+      } else {
+        for await (const part of this.processSSEStream(resp.body, gemmaChannelTransformEnabled, allowedToolNames, body.tool_choice === 'required')) {
+          if ('toolCall' in part) {
+            const tool = body.tools?.find(t => t.function.name === part.toolCall.function.name);
+            if (!tool) continue;
+            validatedArguments(tool, part.toolCall.function.arguments);
+          }
+          yield part;
+        }
+      }
     } finally {
       if (requestId) this.abortControllers.delete(requestId);
     }
@@ -743,163 +802,70 @@ export class LMStudioClient {
   private async *processSSEStream(
     body: ReadableStream<Uint8Array>,
     gemmaChannelTransformEnabled = false,
+    allowedToolNames: ReadonlySet<string> = new Set<string>(),
+    allowBare = false,
+    rawJson = false,
   ): AsyncGenerator<StreamPart, void, unknown> {
     const reader = body.getReader();
     const decoder = new TextDecoder();
-    let sseBuffer = '';
-
-    // State
     const thinkState: ThinkState = { tag: null, pending: '' };
-    const gemmaChannelState: GemmaChannelState = { insideThought: false, pending: '' };
-    let holdBuffer = '';          // text held while waiting for </tool_call>
-    let toolCallYielded = false;  // tracks whether ANY tool call was emitted this turn
-    let lastUsage: { prompt_tokens: number; completion_tokens: number } | undefined;
-
-    // OpenAI-style tool calls assembled from deltas
-    const oaiToolCalls = new Map<number, { id: string; name: string; args: string }>();
-
+    const gemmaState: GemmaChannelState = { insideThought: false, pending: '' };
+    const nativeCalls = new Map<number, { id: string; name: string; args: string }>();
+    let buffer = '', text = '';
+    let finished = false;
+    let truncated = false;
+    let usage: { prompt_tokens: number; completion_tokens: number } | undefined;
     try {
       while (true) {
         const { done, value } = await reader.read();
         if (done) break;
-
-        sseBuffer += decoder.decode(value, { stream: true });
-        const lines = sseBuffer.split('\n');
-        sseBuffer = lines.pop() || '';
-
-        for (const rawLine of lines) {
-          const line = rawLine.trim();
-          if (!line) continue;
-
-          if (line === 'data: [DONE]') {
-            // Flush hold buffer
-            if (holdBuffer) {
-              yield* this.flushHoldBuffer(holdBuffer, toolCallYielded);
-              holdBuffer = '';
-            }
-            // Emit OpenAI-style tool calls
-            for (const [idx, tc] of oaiToolCalls) {
-              this.log(`OAI tool call [${idx}]: id="${tc.id}" name="${tc.name}" args="${tc.args.slice(0, 200)}"`);
-              if (tc.id && tc.name) {
-                toolCallYielded = true;
-                yield { toolCall: { id: tc.id, type: 'function', function: { name: tc.name, arguments: tc.args } } };
-              } else {
-                this.log(`Skipping incomplete OAI tool call [${idx}]: id="${tc.id}" name="${tc.name}"`);
-              }
-            }
-            oaiToolCalls.clear();
-            continue;
-          }
-
-          if (!line.startsWith('data: ')) continue;
+        buffer += decoder.decode(value, {stream: true});
+        const lines = buffer.split('\n');
+        buffer = lines.pop() ?? '';
+        for (const line of lines) {
+          if (!line.trim().startsWith('data:')) continue;
+          const data = line.trim().slice(5).trim();
+          if (data === '[DONE]') { finished = true; continue; }
           let chunk: ChatCompletionChunk;
-          try { chunk = JSON.parse(line.slice(6)); } catch { continue; }
-
-          // Capture token usage (LM Studio sends it in a final chunk with empty choices).
-          if (chunk.usage
-            && typeof chunk.usage.prompt_tokens === 'number'
-            && typeof chunk.usage.completion_tokens === 'number') {
-            lastUsage = { prompt_tokens: chunk.usage.prompt_tokens, completion_tokens: chunk.usage.completion_tokens };
+          try { chunk = JSON.parse(data); } catch { continue; }
+          if (typeof chunk.usage?.prompt_tokens === 'number' && typeof chunk.usage?.completion_tokens === 'number') {
+            usage = {prompt_tokens: chunk.usage.prompt_tokens, completion_tokens: chunk.usage.completion_tokens};
           }
-
           const choice = chunk.choices?.[0];
           if (!choice) continue;
-
-          // Log finish_reason when present
-          if (choice.finish_reason) {
-            this.log(`finish_reason: ${choice.finish_reason} (accumulated ${oaiToolCalls.size} OAI tool calls)`);
+          if (choice.finish_reason === 'length' || choice.finish_reason === 'content_filter') truncated = true;
+          if (choice.finish_reason === 'stop' || choice.finish_reason === 'tool_calls') finished = true;
+          for (const tc of choice.delta?.tool_calls ?? []) {
+            const current = nativeCalls.get(tc.index) ?? {id: '', name: '', args: ''};
+            if (tc.id) current.id = tc.id;
+            if (tc.function?.name) current.name += tc.function.name;
+            if (tc.function?.arguments) current.args += tc.function.arguments;
+            nativeCalls.set(tc.index, current);
           }
-
-          // ── OpenAI-style delta.tool_calls ──────────────────────────
-          if (choice.delta?.tool_calls) {
-            for (const tc of choice.delta.tool_calls) {
-              if (!oaiToolCalls.has(tc.index)) oaiToolCalls.set(tc.index, { id: '', name: '', args: '' });
-              const cur = oaiToolCalls.get(tc.index)!;
-              if (tc.id) cur.id = tc.id;
-              if (tc.function?.name) cur.name = tc.function.name;
-              if (tc.function?.arguments) cur.args += tc.function.arguments;
-            }
-          }
-
-          // ── Text content ──────────────────────────────────────────
-          const rawContent = choice.delta?.content;
-          if (!rawContent) continue;
-
-          let text = this.filterText(rawContent, thinkState);
-          if (gemmaChannelTransformEnabled) {
-            text = this.filterGemmaChannelContent(text, gemmaChannelState);
-          }
-          if (!text) continue;
-
-          // Always accumulate into holdBuffer so we can detect tool calls
-          // even after a previous tool call was already yielded.
-          holdBuffer += text;
-
-          // Try to extract tool calls from the buffer first
-          let foundToolCall = false;
-
-          // Check for complete XML tool calls
-          if (holdBuffer.includes('</tool_call>')) {
-            const parsed = this.parseXmlToolCalls(holdBuffer);
-            if (parsed.calls.length > 0) {
-              for (const tc of parsed.calls) { toolCallYielded = true; yield { toolCall: tc }; }
-              holdBuffer = parsed.remaining;
-              foundToolCall = true;
-            }
-          }
-
-          // Check for legacy tool calls
-          if (holdBuffer.includes('<|channel|>') && holdBuffer.includes('<|message|>') && holdBuffer.includes('}')) {
-            const parsed = this.parseLegacyToolCalls(holdBuffer);
-            if (parsed.calls.length > 0) {
-              for (const tc of parsed.calls) { toolCallYielded = true; yield { toolCall: tc }; }
-              holdBuffer = parsed.remaining;
-              foundToolCall = true;
-            }
-          }
-
-          if (foundToolCall) continue;
-
-          // Still accumulating a partial tool-call tag → keep holding
-          if (holdBuffer.includes('<tool_call') || holdBuffer.includes('<|channel|>')) {
-            continue;
-          }
-
-          // No tool-call tag in buffer → emit as text (but only if no
-          // tool call was ever yielded — text after tool calls is filler)
-          if (!toolCallYielded) {
-            yield { text: holdBuffer };
-          }
-          holdBuffer = '';
+          const raw = choice.delta?.content;
+          if (!raw) continue;
+          let clean = rawJson ? raw : this.filterText(raw, thinkState);
+          if (!rawJson && gemmaChannelTransformEnabled) clean = this.filterGemmaChannelContent(clean, gemmaState);
+          if (allowedToolNames.size || rawJson) text += clean;
+          else if (clean) yield {text: clean};
         }
       }
-
-      // Stream ended — report token usage first so VS Code can account for it,
-      // then flush any remaining text/tool calls.
-      if (lastUsage) {
-        this.log(`Stream usage: prompt=${lastUsage.prompt_tokens} completion=${lastUsage.completion_tokens}`);
-        yield { usage: lastUsage };
-      }
-      if (holdBuffer) yield* this.flushHoldBuffer(holdBuffer, toolCallYielded);
-      for (const [, tc] of oaiToolCalls) {
-        if (tc.id && tc.name) {
-          yield { toolCall: { id: tc.id, type: 'function', function: { name: tc.name, arguments: tc.args } } };
+      if (rawJson) {
+        if (!finished || truncated) throw new Error('Incomplete structured tool arguments');
+        if (text) yield {text};
+      } else if (finished && !truncated && nativeCalls.size && allowedToolNames.size) {
+        for (const tc of nativeCalls.values()) {
+          const name = resolveToolName(tc.name, [...allowedToolNames]);
+          if (tc.id && name) yield {toolCall: {id: tc.id, type: 'function', function: {name, arguments: tc.args}}};
         }
+      } else if (text) {
+        const call = finished && !truncated ? parseStandaloneCall(text, [...allowedToolNames], allowBare) : undefined;
+        if (call) yield {toolCall: call};
+        else yield {text};
       }
+      if (usage) yield {usage};
     } finally {
       reader.releaseLock();
-    }
-  }
-
-  /** Flush the hold buffer: extract tool calls, then emit remaining text only if no tool call was ever yielded. */
-  private *flushHoldBuffer(buf: string, alreadyYielded: boolean): Generator<StreamPart, void, unknown> {
-    const xml = this.parseXmlToolCalls(buf);
-    const legacy = this.parseLegacyToolCalls(xml.remaining);
-    const allCalls = [...xml.calls, ...legacy.calls];
-    for (const tc of allCalls) yield { toolCall: tc };
-    if (allCalls.length === 0 && !alreadyYielded) {
-      const cleaned = legacy.remaining.trim();
-      if (cleaned) yield { text: cleaned };
     }
   }
 
@@ -1036,62 +1002,6 @@ export class LMStudioClient {
   }
 
   // ── Tool-call parsers ─────────────────────────────────────────────────
-
-  /** Parse <tool_call>{…}</tool_call> blocks. */
-  private parseXmlToolCalls(text: string): { calls: ToolCall[]; remaining: string } {
-    const calls: ToolCall[] = [];
-    let remaining = text;
-    let idx = 0;
-    for (const m of text.matchAll(XML_TOOL_CALL_RE)) {
-      try {
-        const parsed = JSON.parse(m[1].trim()) as { name?: string; arguments?: unknown };
-        if (parsed.name) {
-          const argsStr = typeof parsed.arguments === 'string' ? parsed.arguments : JSON.stringify(parsed.arguments ?? {});
-          calls.push({ id: `call_${Date.now()}_${idx++}`, type: 'function', function: { name: parsed.name, arguments: argsStr } });
-          remaining = remaining.replace(m[0], '');
-          this.log(`Parsed XML tool call: ${parsed.name}`);
-        }
-      } catch (e) { this.log(`XML tool-call parse error: ${e}`); }
-    }
-    return { calls, remaining };
-  }
-
-  /** Parse legacy <|channel|>…<|message|>{…} and <|fn_name|>{…} formats. */
-  private parseLegacyToolCalls(text: string): { calls: ToolCall[]; remaining: string } {
-    const calls: ToolCall[] = [];
-    let remaining = text;
-    let idx = 0;
-
-    const channelRe = /<\|channel\|>.*?to=functions\/([^\s<]+)\s*<\|constrain\|>json<\|message\|>([\s\S]*?\})(?=<\||$)/g;
-    for (const m of text.matchAll(channelRe)) {
-      try {
-        JSON.parse(m[2]);
-        calls.push({ id: `call_${Date.now()}_${idx++}`, type: 'function', function: { name: m[1], arguments: m[2] } });
-        remaining = remaining.replace(m[0], '');
-        this.log(`Parsed legacy tool call: ${m[1]}`);
-      } catch { /* skip */ }
-    }
-
-    const simpleRe = /<\|([a-zA-Z_][a-zA-Z0-9_]*)\|>(\{[\s\S]*?\})(?=<\||$)/g;
-    const skip = new Set(['channel', 'constrain', 'message', 'endoftext', 'im_start', 'im_end']);
-    for (const m of remaining.matchAll(simpleRe)) {
-      if (skip.has(m[1].toLowerCase())) continue;
-      try {
-        JSON.parse(m[2]);
-        calls.push({ id: `call_${Date.now()}_${idx++}`, type: 'function', function: { name: m[1], arguments: m[2] } });
-        remaining = remaining.replace(m[0], '');
-        this.log(`Parsed simple tool call: ${m[1]}`);
-      } catch { /* skip */ }
-    }
-
-    remaining = remaining
-      .replace(/<\|channel\|>.*?(?=<\||$)/g, '')
-      .replace(/<\|constrain\|>.*?(?=<\||$)/g, '')
-      .replace(/<\|message\|>/g, '')
-      .trim();
-
-    return { calls, remaining };
-  }
 
   private normalizeOutgoingMessages(messages: ChatMessage[]): ChatMessage[] {
     return messages

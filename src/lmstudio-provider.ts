@@ -2,6 +2,7 @@ import * as vscode from 'vscode';
 import { LMStudioClient } from './lmstudio-client';
 import { Logger } from './logger';
 import { normalizeToolParameters } from './tool-schema';
+import { explicitlyRequestedTool, validatedArguments } from './tool-call-validation';
 import { LMStudioModel, ChatMessage, ChatTool, ChatMessageContentPart } from './types';
 
 /**
@@ -196,7 +197,7 @@ export class LMStudioProvider implements vscode.LanguageModelChatProvider<LMStud
       mergedModels.set(model.id, {
         ...existing,
         ...model,
-        loaded: true,
+        loaded: model.loaded ?? existing?.loaded ?? true,
         display_name: model.display_name ?? existing?.display_name,
         publisher: model.publisher ?? existing?.publisher,
         // The live API entry may omit the context length (e.g. older server
@@ -205,6 +206,7 @@ export class LMStudioProvider implements vscode.LanguageModelChatProvider<LMStud
       });
     }
 
+    const previousModels = JSON.stringify(this.availableModels);
     this.availableModels = Array.from(mergedModels.values()).sort((left, right) => {
       const leftLoaded = left.loaded ? 1 : 0;
       const rightLoaded = right.loaded ? 1 : 0;
@@ -221,6 +223,12 @@ export class LMStudioProvider implements vscode.LanguageModelChatProvider<LMStud
       this.log(`Found ${this.availableModels.length} model(s): ${this.availableModels.map(m => m.id).join(', ')}`);
     }
 
+    if (previousModels !== JSON.stringify(this.availableModels)) {
+      this._onDidChangeLanguageModelChatInformation.fire();
+    }
+  }
+
+  notifyConfigurationChanged(): void {
     this._onDidChangeLanguageModelChatInformation.fire();
   }
 
@@ -237,17 +245,25 @@ export class LMStudioProvider implements vscode.LanguageModelChatProvider<LMStud
 
     const config = vscode.workspace.getConfiguration('lmstudio-copilot');
     const configuredMaxInputTokens = config.get<number>('maxInputTokens', 1048576);
-    const configuredMaxOutputTokens = config.get<number>('maxOutputTokens', 16384);
+    const configuredMaxOutputTokens = config.get<number>('maxOutputTokens', 8192);
     const enableToolCalling = config.get<boolean>('enableToolCalling', true);
 
     return this.availableModels.map(model => {
-      const contextLength = typeof model.max_context_length === 'number' && model.max_context_length > 0
-        ? model.max_context_length
-        : FALLBACK_CONTEXT_TOKENS;
+      const validLimit = (n: number | undefined): n is number =>
+        typeof n === 'number' && Number.isFinite(n) && n >= 2;
+      const loadedContext = model.loaded !== false && validLimit(model.loaded_context_length)
+        ? Math.floor(model.loaded_context_length) : undefined;
+      const supportedContext = validLimit(model.max_context_length)
+        ? Math.floor(model.max_context_length) : undefined;
+      const contextLength = loadedContext === undefined
+        ? supportedContext ?? FALLBACK_CONTEXT_TOKENS
+        : Math.min(loadedContext, supportedContext ?? loadedContext);
       const safeOutputLimit = Number.isFinite(configuredMaxOutputTokens) && configuredMaxOutputTokens > 0
         ? Math.floor(configuredMaxOutputTokens)
-        : 16384;
-      const maxOutputTokens = Math.min(safeOutputLimit, Math.max(1, Math.floor(contextLength / 2)));
+        : 8192;
+      // Large output reservations starve Copilot's static prompt before the
+      // provider is invoked. Reserve at most one eighth of the total context.
+      const maxOutputTokens = Math.max(1, Math.min(safeOutputLimit, Math.floor(contextLength / 8)));
       const safeInputLimit = Number.isFinite(configuredMaxInputTokens) && configuredMaxInputTokens > 0
         ? Math.floor(configuredMaxInputTokens)
         : FALLBACK_CONTEXT_TOKENS;
@@ -255,7 +271,7 @@ export class LMStudioProvider implements vscode.LanguageModelChatProvider<LMStud
 
       this.log(
         `Context budget for ${model.id}: context=${contextLength}, input=${maxInputTokens}, output=${maxOutputTokens}` +
-        (typeof model.max_context_length === 'number' && model.max_context_length > 0 ? '' : ' (fallback context)'),
+        ` (source=${loadedContext !== undefined ? 'loaded' : supportedContext !== undefined ? 'supported/provisional' : 'fallback'})`,
       );
 
       return {
@@ -296,7 +312,9 @@ export class LMStudioProvider implements vscode.LanguageModelChatProvider<LMStud
       throw new Error(`LM Studio could not load the selected model: ${modelId}`);
     }
 
-    if (!model.isLoaded) {
+    // Re-read live metadata even if the host cached the model as loaded.
+    // A model may have been unloaded or reloaded with a different context.
+    {
       await this.refreshModels();
       const refreshedInformation = this.provideLanguageModelChatInformation({ silent: false }, token);
       if (Array.isArray(refreshedInformation)) {
@@ -416,13 +434,18 @@ export class LMStudioProvider implements vscode.LanguageModelChatProvider<LMStud
           }
           this.requestDedupSet.add(dedupKey);
 
-          // Safely parse arguments — default to {} on failure
+          // Never report unavailable, malformed or schema-invalid tool calls.
+          const registeredTool = tools?.find(tool => tool.function.name === tc.function.name);
+          if (!registeredTool) {
+            this.warn(`Ignoring unavailable tool call: ${tc.function.name}`);
+            continue;
+          }
           let parsedArgs: Record<string, unknown>;
           try {
-            parsedArgs = JSON.parse(tc.function.arguments || '{}');
-          } catch (e) {
-            this.warn(`Tool call "${tc.function.name}" has invalid JSON args: ${tc.function.arguments}`);
-            parsedArgs = {};
+            parsedArgs = validatedArguments(registeredTool, tc.function.arguments);
+          } catch (error) {
+            this.warn(`Invalid arguments for tool ${tc.function.name}: ${error}`);
+            continue;
           }
 
           this.log(`Tool call: ${tc.function.name} (id=${tc.id}) args=${JSON.stringify(parsedArgs).slice(0, 200)}`);
@@ -725,13 +748,21 @@ export class LMStudioProvider implements vscode.LanguageModelChatProvider<LMStud
         for (const term of queryTerms) {
           if (descriptionTerms.has(term)) relevance += 1;
         }
+        const lastMessage = messages.at(-1);
+        const explicitName = lastMessage && this.isUserRole(lastMessage.role)
+          ? explicitlyRequestedTool(this.extractMessageContent(lastMessage), tools.map(t => t.name))
+          : undefined;
+        const explicitlyRequested = tool.name === explicitName;
+        if (explicitlyRequested) relevance += 1000;
         const cost = Math.ceil(JSON.stringify(chatTool).length / 4) + 8;
         candidates.push({
           name: tool.name,
           tool: chatTool,
           cost,
           score: relevance,
-          required: usedToolNames.has(tool.name),
+          // An exact tool name in the user's recent request is an explicit
+          // selection and must survive maxTools pruning.
+          required: usedToolNames.has(tool.name) || explicitlyRequested,
         });
       } catch (error) {
         invalidCount += 1;
@@ -773,6 +804,10 @@ export class LMStudioProvider implements vscode.LanguageModelChatProvider<LMStud
       `Tool budget: available=${tools.length}, selected=${selected.length}, excluded=${excluded}, ` +
       `invalid=${invalidCount}, prompt≈${promptTokens} tokens, schemas≈${usedSchemaTokens}/${availableSchemaTokens} tokens`,
     );
+    this.log(`Selected tools: ${selected.map((candidate) => candidate.name).join(', ')}`);
+    if (required.length > 0) {
+      this.log(`Required tools: ${required.map((candidate) => candidate.name).join(', ')}`);
+    }
     if (required.some((candidate) => !selected.includes(candidate))) {
       this.warn('One or more previously used tools could not fit in the remaining input-token budget');
     }

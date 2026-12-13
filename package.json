@@ -3,7 +3,7 @@
   "name": "lmstudio-copilot-provider",
   "displayName": "LM Studio for Copilot Chat",
   "description": "Use local LM Studio models inside VS Code Copilot Chat with streaming, tool calling, and optional image generation.",
-  "version": "1.30.12",
+  "version": "1.30.20",
   "publisher": "DanLambiase",
   "license": "MIT",
   "repository": {
@@ -121,7 +121,7 @@
             "type": "boolean",
             "default": false,
             "order": 10,
-            "markdownDescription": "Always treat the configured server as a **remote** server — disables all local CLI operations (auto-start, model discovery via `lms`, server stop). Enable this when you tunnel a remote LM Studio over SSH so its URL looks like `localhost` but should not trigger local CLI commands."
+            "markdownDescription": "Always treat the configured server as a **remote** server \u2014 disables all local CLI operations (auto-start, model discovery via `lms`, server stop). Enable this when you tunnel a remote LM Studio over SSH so its URL looks like `localhost` but should not trigger local CLI commands."
           },
           "lmstudio-copilot.autoFixByokUtilityModel": {
             "type": "boolean",
@@ -168,9 +168,9 @@
           },
           "lmstudio-copilot.maxOutputTokens": {
             "type": "number",
-            "default": 16384,
+            "default": 8192,
             "order": 5,
-            "description": "Maximum output tokens. The effective output limit is capped to half of the model context window so input and tool schemas retain room."
+            "description": "Maximum output tokens. The effective output limit is capped to one eighth of the model context window to preserve room for Copilot system prompts and tool schemas."
           },
           "lmstudio-copilot.maxTools": {
             "type": "number",
@@ -206,7 +206,7 @@
               "high"
             ],
             "enumDescriptions": [
-              "Do not send a reasoning_effort parameter — the model uses its built-in default.",
+              "Do not send a reasoning_effort parameter \u2014 the model uses its built-in default.",
               "Minimal reasoning trace. Faster responses, lower token usage.",
               "Balanced reasoning. Good for most tasks.",
               "Maximum reasoning depth. Best for complex problems, uses more tokens."
@@ -296,7 +296,7 @@
             "type": "string",
             "default": "",
             "order": 2,
-            "description": "Base URL for the image generation server. LM Studio does NOT have an image generation endpoint — leave blank to see setup instructions. For DALL-E (OpenAI): https://api.openai.com. For A1111/Stable Diffusion: typically http://localhost:7860."
+            "description": "Base URL for the image generation server. LM Studio does NOT have an image generation endpoint \u2014 leave blank to see setup instructions. For DALL-E (OpenAI): https://api.openai.com. For A1111/Stable Diffusion: typically http://localhost:7860."
           },
           "lmstudio-copilot.imageGenApiKey": {
             "type": "string",
@@ -627,6 +627,8 @@
     "@typescript-eslint/eslint-plugin": "^7.0.0",
     "@typescript-eslint/parser": "^7.0.0",
     "@vscode/vsce": "^3.7.1",
+    "ajv": "8.18.0",
+    "ajv-formats": "3.0.1",
     "esbuild": "^0.20.0",
     "eslint": "^8.56.0",
     "npm-run-all": "^4.1.5",

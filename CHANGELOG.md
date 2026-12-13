@@ -1,5 +1,53 @@
 # Changelog
 
+## [1.30.20] - 2026-12-05
+
+- Canonicalize Copilot and VS Code namespace aliases such as `copilot_readFile` to the exact registered tool ID (`readFile`).
+- Keep alias matching fail-closed when more than one registered tool could match.
+- Add regression coverage for explicit namespace aliases and standalone call canonicalization.
+
+## [1.30.19] - 2026-12-05
+
+- Resolve unique hyphen, underscore and MCP-prefix aliases before tool selection.
+- Use constrained JSON-schema argument generation for explicitly named UI-TARS tools; preserve normal VS Code tool execution and approval.
+- Validate tool arguments against the registered schema and reject incomplete, ambiguous or unavailable calls instead of guessing from prose.
+- Preserve native structured calls and standalone Qwen tool-call frames.
+
+## [1.30.18] - 2026-12-05
+
+- Log the exact selected and required VS Code tool IDs for diagnosing runtime tool-name translation.
+
+## [1.30.17] - 2026-12-05
+
+- Treat `mcp_`-prefixed VS Code tool names and their short aliases as the same tool for selection, forcing, and recovery.
+- Canonicalize model-emitted aliases back to the exact registered VS Code tool ID before reporting a tool call.
+
+## [1.30.16] - 2026-12-05
+
+- Preserve tools explicitly named by the user before `maxTools` pruning so the requested function always reaches LM Studio.
+- Boost exact tool-name matches above fuzzy relevance ranking.
+
+## [1.30.15] - 2026-12-05
+
+- Force explicitly named tools using LM Studio-compatible `tool_choice: required` while advertising only the requested tool.
+- Add a strong per-request system contract for explicitly named functions so UI-TARS calls rather than describes or substitutes them.
+- Limit recovered malformed textual output to one executable call per turn to prevent runaway invented calls.
+
+## [1.30.14] - 2026-12-05
+
+- Recover malformed textual function calls from UI-TARS and similar local models using only tool names actually supplied by VS Code.
+- Buffer tool-enabled textual output until the turn ends so recoverable calls are converted before Copilot sees them as chat text.
+- Support bare JSON calls, UI-TARS nested function JSON, direct XML function tags, XML argument blocks, and Python-style scalar values.
+- Keep native OpenAI, Qwen XML `<tool_call>`, and legacy channel tool-call handling while validating calls against the active tool set.
+
+
+## [1.30.13] - 2026-12-05
+
+- Separate loaded and supported context metadata, honor legacy API loaded context, and preserve real load state.
+- Default to 8K output and cap output reservation at one eighth of the context to preserve prompt capacity.
+- Refresh the effective context before every chat request and suppress unchanged model-refresh events.
+- Clarify the upstream Copilot static-context limitation.
+
 ## [1.30.12] - 2026-11-16
 
 - Inline local JSON Schema references in MCP tool inputs and exclude malformed or recursive schemas with source diagnostics instead of weakening their constraints.

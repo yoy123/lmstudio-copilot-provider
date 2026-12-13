@@ -211,13 +211,17 @@ Then run **Developer: Reload Window**.
 `lmstudio-copilot.maxInputTokens` caps the prompt tokens advertised to Copilot.
 Its default is 1,048,576 tokens, but the model's reported context length and
 reserved output capacity limit the effective input budget. The configured
-`maxOutputTokens` is capped to half of the model's context window so small
-contexts retain room for prompts and tools. Models without context metadata use
+`maxOutputTokens` defaults to 8,192 and is capped to one eighth of the model's
+context window so static instructions, prompts and tools retain room. Models without context metadata use
 a conservative 32,768-token fallback.
 
 A model's supported context maximum is not necessarily its loaded context size.
 Check the context configured in LM Studio before increasing this setting; the
-extension uses loaded-instance context metadata when the server provides it.
+extension uses v1 loaded-instance or v0 loaded-context metadata when available,
+keeps supported and loaded lengths separate, and refreshes the budget before
+each request. Unloaded models advertise supported context provisionally; the
+actual load may be smaller. Provider-side filtering cannot change an upstream
+Copilot Agent Host rejection; disable unrelated MCP tools in that session.
 
 On VS Code 1.140 and later, token usage returned by LM Studio is forwarded to
 Copilot's session accounting. Older VS Code versions skip that data part for
