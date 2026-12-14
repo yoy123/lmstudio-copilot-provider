@@ -168,8 +168,35 @@ export class LMStudioProvider implements vscode.LanguageModelChatProvider<LMStud
       return Buffer.from(new Uint8Array(data));
     }
 
-    if (Array.isArray(data) && data.every((item) => typeof item === 'number')) {
-      return Buffer.from(data);
+    const isByte = (value: unknown): value is number =>
+      typeof value === 'number' && Number.isInteger(value) && value >= 0 && value <= 255;
+    if (Array.isArray(data)) {
+      return data.every(isByte) ? Buffer.from(data) : null;
+    }
+
+    if (typeof data === 'string') {
+      const base64 = data.startsWith('data:')
+        ? /^data:[^;,]+;base64,([\s\S]*)$/i.exec(data)?.[1]
+        : data;
+      if (!base64 || !/^[A-Za-z0-9+/]+={0,2}$/.test(base64)
+        || (base64.includes('=') && base64.length % 4 !== 0)) {
+        return null;
+      }
+      const bytes = Buffer.from(base64, 'base64');
+      return bytes.toString('base64').replace(/=+$/, '') === base64.replace(/=+$/, '') ? bytes : null;
+    }
+
+    if (typeof data === 'object' && data !== null) {
+      if ('buffer' in data && data.buffer instanceof Uint8Array) {
+        return Buffer.from(data.buffer);
+      }
+      if ('type' in data && data.type === 'Buffer' && 'data' in data && Array.isArray(data.data)) {
+        return data.data.every(isByte) ? Buffer.from(data.data) : null;
+      }
+      const entries = Object.entries(data);
+      if (entries.length > 0 && entries.every(([key, value], index) => key === String(index) && isByte(value))) {
+        return Buffer.from(entries.map(([, value]) => value));
+      }
     }
 
     return null;
@@ -337,7 +364,7 @@ export class LMStudioProvider implements vscode.LanguageModelChatProvider<LMStud
     const requestId = `req-${Date.now()}-${Math.random().toString(36).slice(2, 9)}`;
 
     // 1. Convert VS Code messages → OpenAI format
-    const openaiMessages = this.convertMessages(messages);
+    const openaiMessages = this.convertMessages(messages, requestModel.capabilities?.imageInput ?? false);
 
     // Debug: log the converted messages so we can see what's being sent
     this.log(`--- Converted ${openaiMessages.length} messages ---`);
@@ -527,30 +554,17 @@ export class LMStudioProvider implements vscode.LanguageModelChatProvider<LMStud
   // ──────────────────────────────────────────────────────────────────────
 
   async provideTokenCount(
-    _model: LMStudioModelInfo,
+    model: LMStudioModelInfo,
     text: string | vscode.LanguageModelChatRequestMessage,
     _token: vscode.CancellationToken
   ): Promise<number> {
     if (typeof text === 'string') {
       return Math.ceil(text.length / 4);
     }
-    
-    const converted = this.convertToChatMessageContent(text.content);
-    let length = 0;
-    if (typeof converted === 'string') {
-      length = converted.length;
-    } else if (Array.isArray(converted)) {
-      for (const part of converted) {
-        if (part.type === 'text') {
-          length += part.text.length;
-        } else if (part.type === 'image_url') {
-          // Heuristic: images take significant context, often ~1000 tokens or more.
-          // Since we don't have the exact model's tokenisation for images, we use a constant.
-          length += 4000; 
-        }
-      }
-    }
-    return Math.ceil(length / 4);
+
+    return this.estimateChatMessagesTokens(
+      this.convertMessages([text], model.capabilities?.imageInput ?? false),
+    );
   }
 
   // ──────────────────────────────────────────────────────────────────────
@@ -570,8 +584,18 @@ export class LMStudioProvider implements vscode.LanguageModelChatProvider<LMStud
    * We flat-map because one VS Code message may expand into multiple OpenAI
    * messages (e.g. a user message with tool results → one "tool" message per result).
    */
-  private convertMessages(messages: readonly vscode.LanguageModelChatRequestMessage[]): ChatMessage[] {
+  private convertMessages(
+    messages: readonly vscode.LanguageModelChatRequestMessage[],
+    imageInput: boolean,
+  ): ChatMessage[] {
     const result: ChatMessage[] = [];
+    let pendingToolContent: ChatMessageContentPart[] = [];
+    const flushToolContent = (): void => {
+      if (pendingToolContent.length > 0) {
+        result.push({ role: 'user', content: pendingToolContent });
+        pendingToolContent = [];
+      }
+    };
 
     for (const msg of messages) {
       const parts = Array.isArray(msg.content) ? msg.content : [];
@@ -580,19 +604,30 @@ export class LMStudioProvider implements vscode.LanguageModelChatProvider<LMStud
       const toolResultParts = parts.filter((p): p is { callId: string; content: unknown } => this.isToolResultPartLike(p));
       if (toolResultParts.length > 0) {
         for (const part of toolResultParts) {
+          const converted = this.convertToolResult(part.content, imageInput);
           result.push({
             role: 'tool',
-            content: this.extractToolResultText(part.content),
+            content: converted.text,
             tool_call_id: part.callId,
           });
+          if (converted.images.length > 0) {
+            pendingToolContent.push(
+              { type: 'text', text: `[Images returned by tool call ${part.callId}]` },
+              ...converted.images,
+            );
+          }
         }
-        // Include any accompanying content (text/images) as a separate user message
-        const userContent = this.convertToChatMessageContent(msg.content);
+        // Do not insert a user message between replies to parallel tool calls,
+        // even when VS Code supplies the replies in separate request messages.
+        const userContent = this.convertToChatMessageContent(msg.content, imageInput);
         if (!this.isContentEmpty(userContent)) {
-          result.push({ role: 'user', content: userContent });
+          pendingToolContent.push(...(typeof userContent === 'string'
+            ? [{ type: 'text' as const, text: userContent }]
+            : userContent));
         }
         continue;
       }
+      flushToolContent();
 
       // ── Assistant with tool call parts ───────────────────────────────
       if (this.isAssistantRole(msg.role)) {
@@ -620,7 +655,7 @@ export class LMStudioProvider implements vscode.LanguageModelChatProvider<LMStud
       }
 
       // ── Plain message (User/Assistant/System) ────────────────────────
-      const convertedContent = this.convertToChatMessageContent(msg.content);
+      const convertedContent = this.convertToChatMessageContent(msg.content, imageInput);
       if (!this.isContentEmpty(convertedContent)) {
         result.push({
           role: this.mapRole(msg.role),
@@ -629,7 +664,49 @@ export class LMStudioProvider implements vscode.LanguageModelChatProvider<LMStud
       }
     }
 
+    flushToolContent();
     return result;
+  }
+
+  private convertImagePart(
+    part: { mimeType: string; data: unknown },
+    imageInput: boolean,
+  ): ChatMessageContentPart {
+    if (!imageInput) {
+      return { type: 'text', text: `[${part.mimeType} image omitted: the selected model does not support image input]` };
+    }
+    const bytes = this.toBuffer(part.data);
+    if (!bytes?.length) {
+      const text = `[${part.mimeType} image omitted: could not decode image data]`;
+      this.warn(text);
+      return { type: 'text', text };
+    }
+    return {
+      type: 'image_url',
+      image_url: { url: `data:${part.mimeType};base64,${bytes.toString('base64')}` },
+    };
+  }
+
+  private convertToolResult(
+    content: unknown,
+    imageInput: boolean,
+  ): { text: string; images: ChatMessageContentPart[] } {
+    const textParts: unknown[] = [];
+    const images: ChatMessageContentPart[] = [];
+    for (const part of Array.isArray(content) ? content : [content]) {
+      if (this.isImageDataPartLike(part)) {
+        const converted = this.convertImagePart(part, imageInput);
+        if (converted.type === 'image_url') {
+          images.push(converted);
+          textParts.push(`[${part.mimeType} image attached after the tool replies]`);
+        } else {
+          textParts.push(converted.text);
+        }
+      } else {
+        textParts.push(part);
+      }
+    }
+    return { text: this.extractToolResultText(textParts), images };
   }
 
   /**
@@ -637,7 +714,8 @@ export class LMStudioProvider implements vscode.LanguageModelChatProvider<LMStud
    * Handles text and images (vision).
    */
   private convertToChatMessageContent(
-    content: string | readonly any[]
+    content: string | readonly unknown[],
+    imageInput: boolean,
   ): string | ChatMessageContentPart[] {
     if (typeof content === 'string') return content;
 
@@ -646,16 +724,7 @@ export class LMStudioProvider implements vscode.LanguageModelChatProvider<LMStud
       if (this.isTextPartLike(part)) {
         parts.push({ type: 'text', text: part.value });
       } else if (this.isImageDataPartLike(part)) {
-        const bytes = this.toBuffer(part.data);
-        if (!bytes) {
-          continue;
-        }
-
-        const base64 = bytes.toString('base64');
-        parts.push({
-          type: 'image_url',
-          image_url: { url: `data:${part.mimeType};base64,${base64}` }
-        });
+        parts.push(this.convertImagePart(part, imageInput));
       }
     }
 
@@ -887,8 +956,12 @@ export class LMStudioProvider implements vscode.LanguageModelChatProvider<LMStud
 
   private extractToolResultText(content: unknown): string {
     if (typeof content === 'string') return content;
+    if (this.isImageDataPartLike(content)) {
+      return `[${content.mimeType} image omitted from text output]`;
+    }
     if (Array.isArray(content)) {
       return content.map(c => {
+        if (this.isImageDataPartLike(c)) return this.extractToolResultText(c);
         if (this.isTextPartLike(c)) return c.value;
         if (typeof c === 'object' && c !== null && 'value' in c) return String((c as { value: unknown }).value);
         return typeof c === 'string' ? c : JSON.stringify(c);

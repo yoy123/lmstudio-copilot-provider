@@ -214,6 +214,46 @@ test('model discovery falls back to OpenAI endpoints and local readiness skips t
   assert.ok(requests.every(([, authorization]) => authorization === ['Bearer', settings.apiKey].join(' ')));
 });
 
+test('Strata context_length and meta.n_ctx reach the advertised context budget', async () => {
+  for (const metadata of [
+    { context_length: 131072, meta: { n_ctx: 131072 } },
+    { meta: { n_ctx: 131072 } },
+    { context_length: 0, meta: { n_ctx: 131072 } },
+    { context_length: 'invalid', meta: { n_ctx: 131072 } },
+  ]) {
+    global.fetch = async url => url.includes('/api/')
+      ? new Response('', { status: 404 })
+      : Response.json({ data: [{
+        id: 'iq3_s', object: 'model', owned_by: 'strata',
+        status: { value: 'loaded' },
+        architecture: { input_modalities: ['text'], output_modalities: ['text'] },
+        ...metadata,
+      }] });
+    const live = await new LMStudioClient(logger).getModels();
+    assert.equal(live[0].loaded_context_length, 131072);
+    const provider = await providerFor([], live);
+    const info = provider.provideLanguageModelChatInformation({}, token)[0];
+    assert.equal(info.maxInputTokens, 122880);
+    assert.equal(info.maxOutputTokens, 8192);
+  }
+});
+
+test('compatible context aliases preserve native precedence and reject invalid limits', async () => {
+  global.fetch = async () => Response.json({ data: [
+    { ...model(262144), loaded_context_length: 16384, context_length: 131072, meta: { n_ctx: 65536 } },
+    { ...model(undefined, 'alias'), context_length: 131072, meta: { n_ctx: 65536 } },
+    { ...model(undefined, 'invalid'), context_length: -1, meta: { n_ctx: '131072' } },
+  ] });
+  const live = await new LMStudioClient(logger).getModels();
+  assert.equal(live[0].loaded_context_length, 16384);
+  assert.equal(live[0].max_context_length, 262144);
+  assert.equal(live[1].loaded_context_length, 131072);
+  assert.equal(live[2].loaded_context_length, undefined);
+  const provider = await providerFor([], live);
+  assert.deepEqual(provider.provideLanguageModelChatInformation({}, token).map(m => m.maxInputTokens).sort((a, b) => a - b),
+    [14336, 28672, 122880]);
+});
+
 test('discovery rejects invalid responses and accepts empty legacy model lists', async () => {
   const paths = [];
   global.fetch = async url => {
@@ -329,6 +369,123 @@ test('chat requests refresh context limits after lazy-loading an unloaded model'
 function makeTool(name, description = name, inputSchema = { type: 'object', properties: {} }) {
   return { name, description, inputSchema };
 }
+
+function toolImageMessages(data, mimeType = 'image/png') {
+  return [
+    { role: 2, content: [new vscode.LanguageModelToolCallPart('image-call', 'view', { path: 'shot.png' })] },
+    { role: 1, content: [{ callId: 'image-call', content: [
+      new vscode.LanguageModelTextPart('Viewed image file successfully.'),
+      { mimeType, data },
+    ] }] },
+  ];
+}
+
+test('image byte representations round-trip through both user and tool messages', () => {
+  const provider = new LMStudioProvider({}, {}, logger);
+  const bytes = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]);
+  const padded = Buffer.concat([Buffer.from([0]), bytes, Buffer.from([0])]);
+  const base64 = bytes.toString('base64');
+  const forms = [
+    bytes, new Uint8Array(bytes), new Uint8Array(bytes).buffer,
+    new DataView(padded.buffer, padded.byteOffset + 1, bytes.length),
+    [...bytes], base64, `data:image/png;base64,${base64}`,
+    { buffer: new Uint8Array(bytes) }, { type: 'Buffer', data: [...bytes] },
+    Object.fromEntries([...bytes].map((value, index) => [index, value])),
+  ];
+  for (const data of forms) {
+    const toolMessages = provider.convertMessages(toolImageMessages(data), true);
+    assert.deepEqual(toolMessages.map(m => m.role), ['assistant', 'tool', 'user']);
+    assert.equal(toolMessages[1].tool_call_id, 'image-call');
+    assert.match(toolMessages[1].content, /Viewed image file successfully/);
+    assert.ok(!toolMessages[1].content.includes(base64));
+    const toolImage = toolMessages[2].content.find(p => p.type === 'image_url');
+    const userMessages = provider.convertMessages([{ role: 1, content: [{ mimeType: 'image/png', data }] }], true);
+    assert.equal(toolImage.image_url.url, `data:image/png;base64,${base64}`);
+    assert.deepEqual(userMessages[0].content[0], toolImage);
+  }
+});
+
+test('tool images and accompanying content follow all consecutive tool replies', () => {
+  const provider = new LMStudioProvider({}, {}, logger);
+  const image = { mimeType: 'image/png', data: Buffer.from('image') };
+  const messages = [
+    { role: 2, content: ['first', 'second', 'third'].map(id => new vscode.LanguageModelToolCallPart(id, 'view', {})) },
+    { role: 1, content: [
+      { callId: 'first', content: [image] },
+      new vscode.LanguageModelTextPart('Accompanying text'),
+    ] },
+    { role: 1, content: [
+      { callId: 'second', content: [image] },
+      { callId: 'third', content: ['Plain result'] },
+    ] },
+    { role: 2, content: [new vscode.LanguageModelTextPart('Next response')] },
+  ];
+  const converted = provider.convertMessages(messages, true);
+  assert.deepEqual(converted.map(m => m.role), ['assistant', 'tool', 'tool', 'tool', 'user', 'assistant']);
+  assert.deepEqual(converted.slice(1, 4).map(m => m.tool_call_id), ['first', 'second', 'third']);
+  assert.equal(converted[3].content, 'Plain result');
+  assert.equal(converted[4].content.filter(p => p.type === 'image_url').length, 2);
+  const labels = converted[4].content.filter(p => p.type === 'text').map(p => p.text).join(' ');
+  assert.match(labels, /first/);
+  assert.match(labels, /second/);
+  assert.match(labels, /Accompanying text/);
+});
+
+test('unsupported and malformed images yield explicit notes without binary text', () => {
+  const provider = new LMStudioProvider({}, {}, logger);
+  const base64 = Buffer.from('binary image payload').toString('base64');
+  const omitted = provider.convertMessages(toolImageMessages(base64), false);
+  assert.deepEqual(omitted.map(m => m.role), ['assistant', 'tool']);
+  assert.match(omitted[1].content, /does not support image input/);
+  assert.ok(!JSON.stringify(omitted).includes(base64));
+  for (const data of ['%%%invalid%%%', '', { type: 'Buffer', data: [256] }, { 0: 1, 2: 3 }]) {
+    const invalid = provider.convertMessages(toolImageMessages(data), true);
+    assert.match(invalid[1].content, /could not decode/);
+    assert.equal(invalid.length, 2);
+  }
+  assert.ok(logs.some(([level, message]) => level === 'warning' && message.includes('could not decode')));
+  assert.ok(!provider.extractToolResultText([{ mimeType: 'image/png', data: base64 }]).includes(base64));
+});
+
+test('text-only tool replies are unchanged and do not acquire companion messages', () => {
+  const provider = new LMStudioProvider({}, {}, logger);
+  assert.deepEqual(provider.convertMessages([{ role: 1, content: [
+    { callId: 'one', content: [new vscode.LanguageModelTextPart('Text'), ' plus ', { result: 42 }] },
+  ] }], true), [{ role: 'tool', tool_call_id: 'one', content: 'Text plus {"result":42}' }]);
+});
+
+test('outgoing requests use refreshed vision capability and do not count base64 as text', async () => {
+  const bytes = Buffer.alloc(256 * 1024, 42);
+  const client = new LMStudioClient(logger);
+  let vision = true;
+  client.ensureModelLoaded = async () => true;
+  client.getInstalledModels = async () => [];
+  client.getModels = async () => [{ ...model(65536), capabilities: { vision } }];
+  let request;
+  global.fetch = async (_url, init) => {
+    request = JSON.parse(init.body);
+    return new Response(sse(['[DONE]']));
+  };
+  const provider = new LMStudioProvider(client, {}, logger);
+  const messages = toolImageMessages(bytes.toString('base64'));
+  await provider.provideLanguageModelChatResponse({
+    id: 'test-model', lmstudioModelId: 'test-model', capabilities: { imageInput: false },
+  }, messages, {}, { report() {} }, token);
+  const reply = request.messages.find(m => m.role === 'tool');
+  assert.ok(reply.content.length < 200);
+  const image = request.messages.at(-1).content.find(p => p.type === 'image_url');
+  assert.equal(image.image_url.url, `data:image/png;base64,${bytes.toString('base64')}`);
+  assert.ok(provider.estimateChatMessagesTokens(request.messages) < 5000);
+  const count = await provider.provideTokenCount({ capabilities: { imageInput: true } }, messages[1], token);
+  assert.ok(count >= 4000 && count < 5000, `Unexpected tool image token estimate: ${count}`);
+  vision = false;
+  await provider.provideLanguageModelChatResponse({
+    id: 'test-model', lmstudioModelId: 'test-model', capabilities: { imageInput: true },
+  }, messages, {}, { report() {} }, token);
+  assert.equal(request.messages.at(-1).role, 'tool');
+  assert.match(request.messages.at(-1).content, /does not support image input/);
+  assert.ok(!JSON.stringify(request.messages).includes(bytes.toString('base64')));
+});
 
 async function convertedTools(tools, { maxInputTokens = 10000, maxTools = 20, messages = [], openaiMessages = [] } = {}) {
   settings.maxTools = maxTools;

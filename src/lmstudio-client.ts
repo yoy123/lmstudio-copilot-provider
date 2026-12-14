@@ -366,6 +366,8 @@ export class LMStudioClient {
       }
       models = models.filter(model => !['embedding', 'embeddings'].includes(model.type ?? '')).map(model => ({
         ...model,
+        loaded_context_length: [model.loaded_context_length, model.context_length, model.meta?.n_ctx]
+          .find(value => typeof value === 'number' && Number.isFinite(value) && value >= 2),
         loaded: model.loaded ?? (model.state === 'loaded' ? true : model.state === 'not-loaded' ? false : undefined),
       }));
       this.log(`Found ${models.length} models: ${models.map(m => m.id).join(', ')}`);

@@ -108,6 +108,7 @@ Most users can leave the defaults alone. These are the settings that matter most
 - `lmstudio-copilot.autoStartServer`: Start LM Studio automatically when the extension activates
 - `lmstudio-copilot.launchCommand`: Fallback terminal command if CLI-based startup is unavailable
 - `lmstudio-copilot.enableToolCalling`: Enable tool calling for supported models
+- `lmstudio-copilot.terminalToolHidden`: Run this extension's terminal commands without visible terminal tabs (default: `false`)
 - `lmstudio-copilot.maxTools`: Per-request tool count cap; `0` removes only the count cap, not the context-token budget
 - `lmstudio-copilot.enableInlineCompletions`: Enable experimental inline completion suggestions
 - `lmstudio-copilot.inlineCompletionModel`: Optional model ID for inline suggestions (blank = auto-pick)
@@ -130,6 +131,32 @@ Select an LM Studio model in Copilot Chat and start chatting. The extension will
 
 - Tool calling for supported local models
 - Optional image generation through A1111 or DALL-E-compatible endpoints
+
+### Hidden Terminal Tool
+
+Enable `"lmstudio-copilot.terminalToolHidden": true` to run
+`lmstudio_run_in_terminal` without showing or focusing terminal tabs. Commands
+still use VS Code shell integration when available and return output and exit
+codes through the tool result. The existing timeout and cancellation behavior
+applies. Each hidden command uses its own transient terminal, which is disposed
+after completion, failure, cancellation, or timeout; it is not a persistent
+background session for long-running services.
+
+The default remains visible, reusable terminals. When shell integration is
+unavailable, the tool uses its existing shell fallback and disposes the unused
+terminal instead of leaving an empty tab behind. This setting does not control
+Copilot's built-in terminal tools, MCP tools, or the LM Studio server terminal.
+
+### Images Returned by Tools
+
+For models advertising vision support, image data returned by tools is sent as
+`image_url` content in a companion user message after the tool replies. The tool
+messages retain their text, call IDs, and short image placeholders; image bytes
+are never serialized as base64 text in those replies. Models without vision
+support receive an explicit image-omitted note. Undecodable image payloads are
+also noted and logged rather than silently dropped.
+
+Image token counts are estimates, not exact model-specific vision token counts.
 
 ### Inline Autocompletion (Experimental)
 
@@ -219,7 +246,9 @@ A model's supported context maximum is not necessarily its loaded context size.
 Check the context configured in LM Studio before increasing this setting; the
 extension uses v1 loaded-instance or v0 loaded-context metadata when available,
 keeps supported and loaded lengths separate, and refreshes the budget before
-each request. Unloaded models advertise supported context provisionally; the
+each request. OpenAI-compatible servers such as Strata can report runtime context
+using `context_length` or `meta.n_ctx`; these are used when a valid native
+`loaded_context_length` is absent. Unloaded models advertise supported context provisionally; the
 actual load may be smaller. Provider-side filtering cannot change an upstream
 Copilot Agent Host rejection; disable unrelated MCP tools in that session.
 

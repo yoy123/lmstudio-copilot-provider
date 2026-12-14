@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.30.21] - 2026-12-13
+
+- Fix Strata/OpenAI-compatible context discovery by recognizing `context_length` and `meta.n_ctx` without overriding native loaded-context metadata (#74).
+- Add opt-in `terminalToolHidden` execution with transient terminals, per-command cleanup, and no visible tabs; clean up unused terminals after shell fallback (#75).
+- Send tool-returned images as multimodal content after all consecutive tool replies rather than base64 text, with per-request vision gating and explicit omission diagnostics (#76).
+- Accept common serialized image byte representations and include tool images in token estimates.
+
 ## [1.30.20] - 2026-12-05
 
 - Canonicalize Copilot and VS Code namespace aliases such as `copilot_readFile` to the exact registered tool ID (`readFile`).

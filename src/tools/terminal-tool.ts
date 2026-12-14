@@ -90,20 +90,20 @@ async function waitForShellIntegration(
   });
 }
 
-async function createFreshTerminal(
+function createFreshTerminal(
   terminalName: string,
   cwd: string,
-  token: vscode.CancellationToken,
-  shellIntegrationTimeoutMs: number,
-): Promise<{ terminal: vscode.Terminal; shellIntegration: vscode.TerminalShellIntegration | undefined }> {
+  hidden: boolean,
+): vscode.Terminal {
   const terminal = vscode.window.createTerminal({
     name: terminalName,
     cwd,
     env: { VSCODE_SHELL_INTEGRATION: '1' },
+    hideFromUser: hidden,
+    isTransient: hidden,
   });
-  terminal.show(true);
-  const shellIntegration = await waitForShellIntegration(terminal, shellIntegrationTimeoutMs, token);
-  return { terminal, shellIntegration };
+  if (!hidden) terminal.show(true);
+  return terminal;
 }
 
 function normalizePathForComparison(inputPath: string): string {
@@ -125,7 +125,8 @@ function findTerminalForCwd(terminalName: string, cwd: string): vscode.Terminal 
   const wanted = normalizePathForComparison(cwd);
 
   return vscode.window.terminals.find((terminal) => {
-    if (terminal.name !== terminalName) {
+    if (terminal.name !== terminalName
+      || ('hideFromUser' in terminal.creationOptions && terminal.creationOptions.hideFromUser)) {
       return false;
     }
 
@@ -192,6 +193,7 @@ async function executeInTerminal(
   command: string,
   timeoutMs: number,
   token: vscode.CancellationToken,
+  terminalToDisposeOnError?: vscode.Terminal,
 ): Promise<{ output: string; exitCode: number | undefined }> {
 
   if (token.isCancellationRequested) {
@@ -224,6 +226,8 @@ async function executeInTerminal(
       exitCode,
     };
   } catch (error) {
+    // Close an owned hidden terminal before waiting for its blocked reader.
+    terminalToDisposeOnError?.dispose();
     await outputIterator.return?.();
     await readPromise.catch(() => undefined);
     throw error;
@@ -306,6 +310,7 @@ export function createTerminalTool(logger: Logger): vscode.LanguageModelTool<Ter
       const command = options.input.command?.trim();
       const timeoutMs = config.get<number>('terminalToolTimeout', 30000);
       const terminalName = config.get<string>('terminalToolName', 'LM Studio Tool Terminal');
+      const hidden = config.get<boolean>('terminalToolHidden', false);
 
       if (!enabled) {
         return makeResult('Terminal tool is disabled (lmstudio-copilot.enableTerminalTool = false).');
@@ -324,39 +329,38 @@ export function createTerminalTool(logger: Logger): vscode.LanguageModelTool<Ter
 
       const shellIntegrationTimeoutMs = 10000;
 
-      // Try to reuse an existing terminal with shell integration for this cwd.
-      let terminal = findTerminalForCwd(terminalName, cwd);
+      // Hidden calls own their terminal so parallel calls cannot interfere and
+      // cleanup never closes a visible terminal belonging to another command.
+      let terminal = hidden ? undefined : findTerminalForCwd(terminalName, cwd);
       let shellIntegration: vscode.TerminalShellIntegration | undefined;
 
-      if (terminal) {
-        terminal.show(true);
-        shellIntegration = await waitForShellIntegration(terminal, shellIntegrationTimeoutMs, token);
-        if (!shellIntegration) {
-          // Existing terminal lost shell integration; dispose it and open a fresh one.
-          logger.verbose('[run_in_terminal] existing terminal has no shell integration, recreating');
-          terminal.dispose();
-          terminal = undefined;
-        }
-      }
-
-      if (!terminal) {
-        const created = await createFreshTerminal(terminalName, cwd, token, shellIntegrationTimeoutMs);
-        terminal = created.terminal;
-        shellIntegration = created.shellIntegration;
-      }
-
       try {
-        const result = shellIntegration
-          ? await executeInTerminal(shellIntegration, command, timeoutMs, token)
-          : await executeWithShellFallback(command, cwd, timeoutMs, token);
-        const output = result.output;
-        const exitCode = result.exitCode;
+        if (terminal) {
+          terminal.show(true);
+          shellIntegration = await waitForShellIntegration(terminal, shellIntegrationTimeoutMs, token);
+          if (!shellIntegration) {
+            // Existing terminal lost shell integration; dispose it and open a fresh one.
+            logger.verbose('[run_in_terminal] existing terminal has no shell integration, recreating');
+            terminal.dispose();
+            terminal = undefined;
+          }
+        }
+
+        if (!terminal) {
+          terminal = createFreshTerminal(terminalName, cwd, hidden);
+          shellIntegration = await waitForShellIntegration(terminal, shellIntegrationTimeoutMs, token);
+        }
 
         if (!shellIntegration) {
           logger.warn(
             '[run_in_terminal] VS Code shell integration unavailable; using shell fallback execution',
           );
         }
+        const result = shellIntegration
+          ? await executeInTerminal(shellIntegration, command, timeoutMs, token, hidden ? terminal : undefined)
+          : await executeWithShellFallback(command, cwd, timeoutMs, token);
+        const output = result.output;
+        const exitCode = result.exitCode;
 
         logger.verbose(`[run_in_terminal] exit=${exitCode ?? 'unknown'} output=${output.length}b`);
 
@@ -369,6 +373,8 @@ export function createTerminalTool(logger: Logger): vscode.LanguageModelTool<Ter
         const message = error instanceof Error ? error.message : String(error);
         logger.verbose(`[run_in_terminal] error: ${message}`);
         return makeResult(`Terminal execution error: ${message}`);
+      } finally {
+        if (hidden || !shellIntegration) terminal?.dispose();
       }
     },
   };

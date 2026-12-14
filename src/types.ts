@@ -29,6 +29,9 @@ export interface LMStudioModel {
   architecture?: string;
   max_context_length?: number;
   loaded_context_length?: number;
+  // Runtime context aliases exposed by OpenAI-compatible servers such as Strata.
+  context_length?: number;
+  meta?: { n_ctx?: number };
   state?: string;
   capabilities?: {
     vision?: boolean;

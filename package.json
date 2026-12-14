@@ -3,7 +3,7 @@
   "name": "lmstudio-copilot-provider",
   "displayName": "LM Studio for Copilot Chat",
   "description": "Use local LM Studio models inside VS Code Copilot Chat with streaming, tool calling, and optional image generation.",
-  "version": "1.30.20",
+  "version": "1.30.21",
   "publisher": "DanLambiase",
   "license": "MIT",
   "repository": {
@@ -121,7 +121,7 @@
             "type": "boolean",
             "default": false,
             "order": 10,
-            "markdownDescription": "Always treat the configured server as a **remote** server \u2014 disables all local CLI operations (auto-start, model discovery via `lms`, server stop). Enable this when you tunnel a remote LM Studio over SSH so its URL looks like `localhost` but should not trigger local CLI commands."
+            "markdownDescription": "Always treat the configured server as a **remote** server — disables all local CLI operations (auto-start, model discovery via `lms`, server stop). Enable this when you tunnel a remote LM Studio over SSH so its URL looks like `localhost` but should not trigger local CLI commands."
           },
           "lmstudio-copilot.autoFixByokUtilityModel": {
             "type": "boolean",
@@ -159,6 +159,12 @@
             "default": 30000,
             "order": 3,
             "description": "Timeout in milliseconds for model-invoked terminal commands"
+          },
+          "lmstudio-copilot.terminalToolHidden": {
+            "type": "boolean",
+            "default": false,
+            "order": 3.1,
+            "description": "Run this extension's terminal tool in a hidden, transient integrated terminal instead of showing terminal tabs. Hidden terminals are disposed after each command, including on cancellation or timeout. Does not affect Copilot or MCP terminal tools."
           },
           "lmstudio-copilot.maxInputTokens": {
             "type": "number",
@@ -206,7 +212,7 @@
               "high"
             ],
             "enumDescriptions": [
-              "Do not send a reasoning_effort parameter \u2014 the model uses its built-in default.",
+              "Do not send a reasoning_effort parameter — the model uses its built-in default.",
               "Minimal reasoning trace. Faster responses, lower token usage.",
               "Balanced reasoning. Good for most tasks.",
               "Maximum reasoning depth. Best for complex problems, uses more tokens."
@@ -296,7 +302,7 @@
             "type": "string",
             "default": "",
             "order": 2,
-            "description": "Base URL for the image generation server. LM Studio does NOT have an image generation endpoint \u2014 leave blank to see setup instructions. For DALL-E (OpenAI): https://api.openai.com. For A1111/Stable Diffusion: typically http://localhost:7860."
+            "description": "Base URL for the image generation server. LM Studio does NOT have an image generation endpoint — leave blank to see setup instructions. For DALL-E (OpenAI): https://api.openai.com. For A1111/Stable Diffusion: typically http://localhost:7860."
           },
           "lmstudio-copilot.imageGenApiKey": {
             "type": "string",
